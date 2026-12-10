@@ -1,0 +1,253 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Go ${{ matrix.go-version }} & Yaegi
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go-version:
+          - "1.22"
+          - "1.23"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go ${{ matrix.go-version }}
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go-version }}
+          cache: false
+
+      - name: Verify zero external dependencies in go.mod
+        run: |
+          if grep -qE '^\s*require\b' go.mod; then
+            echo "ERROR: go.mod must have zero external dependencies for Traefik Yaegi compatibility"
+            exit 1
+          fi
+
+      - name: Verify gofmt
+        run: |
+          UNFORMATTED=$(gofmt -l .)
+          if [ -n "$UNFORMATTED" ]; then
+            echo "Unformatted Go files:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests with race detector
+        run: go test -race -count=1 -v ./...
+
+      - name: Run full test suite under Traefik Yaegi interpreter
+        run: go run github.com/traefik/yaegi/cmd/yaegi@v0.16.3 test -v .
+
+      - name: Verify Traefik .traefik.yml mapstructure & Yaegi GOPATH plugin load
+        run: |
+          set -euo pipefail
+          SMOKE_DIR=$(mktemp -d)
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          PLUGIN_DIR="$SMOKE_DIR/gopath/src/github.com/Paymos-labs/traefik-paymos-webhook"
+          mkdir -p "$PLUGIN_DIR" "$SMOKE_DIR/runner"
+          cp paymos_webhook.go go.mod .traefik.yml "$PLUGIN_DIR/"
+          cp -r .assets "$PLUGIN_DIR/"
+
+          cat > "$SMOKE_DIR/runner/go.mod" <<'EOF'
+          module yaegismoke
+
+          go 1.22
+
+          require (
+          	github.com/mitchellh/mapstructure v1.5.0
+          	github.com/traefik/yaegi v0.16.3
+          	gopkg.in/yaml.v3 v3.0.1
+          )
+          EOF
+
+          cat > "$SMOKE_DIR/runner/main.go" <<'EOF'
+          package main
+
+          import (
+          	"bytes"
+          	"context"
+          	"crypto/hmac"
+          	"crypto/sha256"
+          	"encoding/hex"
+          	"fmt"
+          	"net/http"
+          	"net/http/httptest"
+          	"os"
+          	"path"
+          	"path/filepath"
+          	"reflect"
+          	"strings"
+          	"time"
+
+          	"github.com/mitchellh/mapstructure"
+          	"github.com/traefik/yaegi/interp"
+          	"github.com/traefik/yaegi/stdlib"
+          	"gopkg.in/yaml.v3"
+          )
+
+          type traefikManifest struct {
+          	DisplayName string                 `yaml:"displayName"`
+          	Type        string                 `yaml:"type"`
+          	IconPath    string                 `yaml:"iconPath"`
+          	Import      string                 `yaml:"import"`
+          	BasePkg     string                 `yaml:"basePkg"`
+          	Summary     string                 `yaml:"summary"`
+          	TestData    map[string]interface{} `yaml:"testData"`
+          }
+
+          func main() {
+          	gopath := os.Args[1]
+          	pluginDir := os.Args[2]
+
+          	manifestBytes, err := os.ReadFile(filepath.Join(pluginDir, ".traefik.yml"))
+          	if err != nil {
+          		panic(err)
+          	}
+          	var manifest traefikManifest
+          	if err := yaml.Unmarshal(manifestBytes, &manifest); err != nil {
+          		panic(err)
+          	}
+          	if manifest.Import == "" || manifest.Type != "middleware" || len(manifest.TestData) == 0 {
+          		panic(fmt.Sprintf("invalid .traefik.yml manifest: %+v", manifest))
+          	}
+          	if manifest.IconPath != "" {
+          		if _, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(manifest.IconPath))); err != nil {
+          			panic(fmt.Sprintf("iconPath %q missing: %v", manifest.IconPath, err))
+          		}
+          	}
+
+          	basePkg := manifest.BasePkg
+          	if basePkg == "" {
+          		basePkg = strings.ReplaceAll(path.Base(manifest.Import), "-", "_")
+          	}
+
+          	i := interp.New(interp.Options{GoPath: gopath})
+          	if err := i.Use(stdlib.Symbols); err != nil {
+          		panic(err)
+          	}
+          	if _, err := i.Eval(fmt.Sprintf(`import %q`, manifest.Import)); err != nil {
+          		panic(err)
+          	}
+          	vCreateCfg, err := i.Eval(basePkg + ".CreateConfig")
+          	if err != nil {
+          		panic(err)
+          	}
+          	vNew, err := i.Eval(basePkg + ".New")
+          	if err != nil {
+          		panic(err)
+          	}
+
+          	// Verify fail-closed validation rejects empty secret under Yaegi.
+          	emptyCfg := vCreateCfg.Call(nil)[0]
+          	badRes := vNew.Call([]reflect.Value{
+          		reflect.ValueOf(context.Background()),
+          		reflect.ValueOf(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})),
+          		emptyCfg,
+          		reflect.ValueOf("paymosWebhook"),
+          	})
+          	if badRes[1].IsNil() || !badRes[0].IsNil() {
+          		panic(fmt.Sprintf("expected fail-closed (nil, err), got (%v, %v)", badRes[0], badRes[1]))
+          	}
+
+          	// Decode .traefik.yml testData using Traefik's exact mapstructure configuration.
+          	cfgVal := vCreateCfg.Call(nil)[0]
+          	decoder, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
+          		DecodeHook:       mapstructure.StringToSliceHookFunc(","),
+          		WeaklyTypedInput: true,
+          		Result:           cfgVal.Interface(),
+          	})
+          	if err != nil {
+          		panic(err)
+          	}
+          	if err := decoder.Decode(manifest.TestData); err != nil {
+          		panic(err)
+          	}
+
+          	verifiedHeader, _ := manifest.TestData["verifiedHeader"].(string)
+          	if verifiedHeader == "" {
+          		verifiedHeader = "X-Paymos-Verified"
+          	}
+          	secret, _ := manifest.TestData["secret"].(string)
+
+          	called := false
+          	next := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+          		called = true
+          		if req.Header.Get(verifiedHeader) != "true" {
+          			panic("missing verified header")
+          		}
+          		if req.Header.Get("Connection") != "keep-alive" {
+          			panic(fmt.Sprintf("unexpected Connection header: %q", req.Header.Get("Connection")))
+          		}
+          		if req.Trailer != nil || req.Header.Get("Trailer") != "" {
+          			panic("expected req.Trailer and Trailer header to be cleared")
+          		}
+          		rw.WriteHeader(http.StatusOK)
+          	})
+
+          	res := vNew.Call([]reflect.Value{
+          		reflect.ValueOf(context.Background()),
+          		reflect.ValueOf(next),
+          		cfgVal,
+          		reflect.ValueOf("paymosWebhook"),
+          	})
+          	if !res[1].IsNil() {
+          		panic(res[1].Interface())
+          	}
+          	handler := res[0].Interface().(http.Handler)
+
+          	rec401 := httptest.NewRecorder()
+          	req401 := httptest.NewRequest(http.MethodPost, "/webhooks/paymos", bytes.NewReader([]byte("{}")))
+          	req401.Header.Set(verifiedHeader, "true")
+          	handler.ServeHTTP(rec401, req401)
+          	if rec401.Code != http.StatusUnauthorized || called {
+          		panic(fmt.Sprintf("expected 401, got %d called=%v", rec401.Code, called))
+          	}
+          	if req401.Header.Get(verifiedHeader) != "" {
+          		panic("spoofed verified header not stripped")
+          	}
+
+          	now := time.Now().Unix()
+          	body := []byte(`{"event_id":"evt_ci_smoke","event_type":"invoice.paid"}`)
+          	mac := hmac.New(sha256.New, []byte(secret))
+          	fmt.Fprintf(mac, "%d.", now)
+          	mac.Write(body)
+          	sig := hex.EncodeToString(mac.Sum(nil))
+
+          	rec200 := httptest.NewRecorder()
+          	req200 := httptest.NewRequest(http.MethodPost, "/webhooks/paymos", bytes.NewReader(body))
+          	req200.Header.Set("X-Webhook-Signature", fmt.Sprintf("t=%d,v1=%s", now, sig))
+          	req200.Header.Set("Connection", "keep-alive, "+verifiedHeader)
+          	req200.Header.Set("Trailer", verifiedHeader)
+          	req200.Trailer = http.Header{verifiedHeader: []string{"spoofed"}}
+          	handler.ServeHTTP(rec200, req200)
+          	if rec200.Code != http.StatusOK || !called {
+          		panic(fmt.Sprintf("expected 200, got %d called=%v body=%s", rec200.Code, called, rec200.Body.String()))
+          	}
+          	fmt.Println("YAEGI_MAPSTRUCTURE_SMOKE_PASS: .traefik.yml decoded via mapstructure and verified under Yaegi v0.16.3")
+          }
+          EOF
+
+          cd "$SMOKE_DIR/runner"
+          go mod tidy
+          go run . "$SMOKE_DIR/gopath" "$PLUGIN_DIR"
