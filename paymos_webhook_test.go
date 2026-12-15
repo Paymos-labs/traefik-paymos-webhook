@@ -10,8 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -69,6 +74,198 @@ func assertSecurityHeaders(t *testing.T, rec *httptest.ResponseRecorder) {
 	}
 }
 
+// TestAll20ConformanceVectorsFromContract verifies all 20 vectors from
+// testdata/contract.json (3 canonical Merchant API request-signing vectors,
+// 1 dual-v1 webhook vector, and 16 TON v1/v2 webhook vectors) and pins the
+// canonical outputs directly.
+func TestAll20ConformanceVectorsFromContract(t *testing.T) {
+	type signingVector struct {
+		APIKey        string `json:"api_key"`
+		APISecret     string `json:"api_secret"`
+		Timestamp     string `json:"timestamp"`
+		Method        string `json:"method"`
+		Path          string `json:"path"`
+		Query         string `json:"query"`
+		Body          string `json:"body"`
+		BodySHA256    string `json:"body_sha256"`
+		Signature     string `json:"signature"`
+		Authorization string `json:"authorization"`
+	}
+	type tonWebhookVector struct {
+		Name      string `json:"name"`
+		EventID   string `json:"event_id"`
+		EventType string `json:"event_type"`
+		Version   int    `json:"version"`
+		Header    string `json:"header"`
+		RawBody   string `json:"raw_body"`
+	}
+	type contractDoc struct {
+		BaseURL string `json:"base_url"`
+		Vectors struct {
+			PostSigning          signingVector `json:"post_signing"`
+			PostEmptyBodySigning signingVector `json:"post_empty_body_signing"`
+			GetQuerySigning      signingVector `json:"get_query_signing"`
+			Webhook              struct {
+				Secret           string `json:"secret"`
+				Timestamp        int64  `json:"timestamp"`
+				Now              int64  `json:"now"`
+				ToleranceSeconds int64  `json:"tolerance_seconds"`
+				RawBody          string `json:"raw_body"`
+				Signature        string `json:"signature"`
+				Header           string `json:"header"`
+			} `json:"webhook"`
+			TonWebhooks struct {
+				Secret  string             `json:"secret"`
+				Now     int64              `json:"now"`
+				Vectors []tonWebhookVector `json:"vectors"`
+			} `json:"ton_webhooks"`
+		} `json:"vectors"`
+	}
+
+	rawContract, err := os.ReadFile(filepath.Join("testdata", "contract.json"))
+	if err != nil {
+		t.Fatalf("failed reading testdata/contract.json: %v", err)
+	}
+	var doc contractDoc
+	if err := json.Unmarshal(rawContract, &doc); err != nil {
+		t.Fatalf("failed parsing testdata/contract.json: %v", err)
+	}
+	if doc.BaseURL != CanonicalAPIBaseURL {
+		t.Fatalf("contract base_url = %q, want %q", doc.BaseURL, CanonicalAPIBaseURL)
+	}
+	if len(doc.Vectors.TonWebhooks.Vectors) != 16 {
+		t.Fatalf("expected 16 TON webhook vectors in contract.json, got %d", len(doc.Vectors.TonWebhooks.Vectors))
+	}
+
+	t.Run("post_signing", func(t *testing.T) {
+		v := doc.Vectors.PostSigning
+		ts, err := strconv.ParseInt(v.Timestamp, 10, 64)
+		if err != nil {
+			t.Fatalf("invalid timestamp: %v", err)
+		}
+		res, err := SignRequest(v.APIKey, v.APISecret, v.Method, v.Path, v.Query, []byte(v.Body), ts)
+		if err != nil {
+			t.Fatalf("SignRequest error: %v", err)
+		}
+		if res.BodySHA256 != "e9eb495accbce2a0e95bbe079b9f9e42ccae20371c1516e3ed3036d2a787cf53" || res.BodySHA256 != v.BodySHA256 {
+			t.Fatalf("body_sha256 = %q, want %q", res.BodySHA256, v.BodySHA256)
+		}
+		if res.Signature != "AS+pbf8GlSGee9Oh5XhpasBpXB488AGEoqjDMx+dwak=" || res.Signature != v.Signature {
+			t.Fatalf("signature = %q, want %q", res.Signature, v.Signature)
+		}
+		if res.Authorization != "HMAC-SHA256 pk_test_key:AS+pbf8GlSGee9Oh5XhpasBpXB488AGEoqjDMx+dwak=" || res.Authorization != v.Authorization {
+			t.Fatalf("authorization = %q, want %q", res.Authorization, v.Authorization)
+		}
+		if res.RequestTimestamp != "1700000000" {
+			t.Fatalf("RequestTimestamp = %q", res.RequestTimestamp)
+		}
+	})
+
+	t.Run("post_empty_body_signing", func(t *testing.T) {
+		v := doc.Vectors.PostEmptyBodySigning
+		ts, err := strconv.ParseInt(v.Timestamp, 10, 64)
+		if err != nil {
+			t.Fatalf("invalid timestamp: %v", err)
+		}
+		res, err := SignRequest(v.APIKey, v.APISecret, v.Method, v.Path, v.Query, []byte(v.Body), ts)
+		if err != nil {
+			t.Fatalf("SignRequest error: %v", err)
+		}
+		if res.BodySHA256 != "" {
+			t.Fatalf("expected empty body_sha256, got %q", res.BodySHA256)
+		}
+		if res.Signature != "3vOr/bIyVDPQWapX33E1H5tdzAseP+orHIX0q/HNuR8=" || res.Signature != v.Signature {
+			t.Fatalf("signature = %q, want %q", res.Signature, v.Signature)
+		}
+		if res.Authorization != "HMAC-SHA256 pk_test_key:3vOr/bIyVDPQWapX33E1H5tdzAseP+orHIX0q/HNuR8=" || res.Authorization != v.Authorization {
+			t.Fatalf("authorization = %q, want %q", res.Authorization, v.Authorization)
+		}
+	})
+
+	t.Run("get_query_signing", func(t *testing.T) {
+		v := doc.Vectors.GetQuerySigning
+		q := CanonicalQuery(url.Values{
+			"status":     []string{"paid_over", "paid"},
+			"project_id": []string{"prj/a"},
+			"limit":      []string{"50"},
+		})
+		if q != v.Query || q != "?limit=50&project_id=prj%2Fa&status=paid&status=paid_over" {
+			t.Fatalf("CanonicalQuery = %q, want %q", q, v.Query)
+		}
+		ts, err := strconv.ParseInt(v.Timestamp, 10, 64)
+		if err != nil {
+			t.Fatalf("invalid timestamp: %v", err)
+		}
+		res, err := SignRequest(v.APIKey, v.APISecret, v.Method, v.Path, q, nil, ts)
+		if err != nil {
+			t.Fatalf("SignRequest error: %v", err)
+		}
+		if res.Signature != "O8M5GGSzzJAgj5w1jDViIWS4njJvohvnZi7+twuG+e0=" || res.Signature != v.Signature {
+			t.Fatalf("signature = %q, want %q", res.Signature, v.Signature)
+		}
+	})
+
+	t.Run("standard_webhook_dual_v1", func(t *testing.T) {
+		wv := doc.Vectors.Webhook
+		if wv.Signature != conformanceWebhookSig || wv.Header != conformanceWebhookHeader {
+			t.Fatalf("contract webhook vector drift detected")
+		}
+		ts, ok := VerifyWebhookHeader(wv.Header, []byte(wv.RawBody), []string{wv.Secret}, wv.Now, wv.ToleranceSeconds)
+		if !ok || ts != wv.Timestamp {
+			t.Fatalf("VerifyWebhookHeader failed: ok=%v ts=%d want=%d", ok, ts, wv.Timestamp)
+		}
+	})
+
+	cfg := CreateConfig()
+	cfg.Secret = doc.Vectors.TonWebhooks.Secret
+	cfg.TimestampHeader = "X-Paymos-Verified-Timestamp"
+	cfg.EventIDHeader = "X-Paymos-Event-Id"
+	cfg.EventTypeHeader = "X-Paymos-Event-Type"
+
+	for _, vec := range doc.Vectors.TonWebhooks.Vectors {
+		t.Run("ton_"+vec.Name, func(t *testing.T) {
+			var (
+				gotBody      []byte
+				gotVerified  string
+				gotTimestamp string
+				gotEventID   string
+				gotEventType string
+			)
+			next := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+				var rerr error
+				gotBody, rerr = io.ReadAll(req.Body)
+				if rerr != nil {
+					t.Errorf("read downstream body failed: %v", rerr)
+				}
+				gotVerified = req.Header.Get("X-Paymos-Verified")
+				gotTimestamp = req.Header.Get("X-Paymos-Verified-Timestamp")
+				gotEventID = req.Header.Get("X-Paymos-Event-Id")
+				gotEventType = req.Header.Get("X-Paymos-Event-Type")
+				rw.WriteHeader(http.StatusOK)
+			})
+			mw := newTestMiddleware(t, cfg, next, doc.Vectors.TonWebhooks.Now)
+
+			req := httptest.NewRequest(http.MethodPost, "/webhooks/paymos", strings.NewReader(vec.RawBody))
+			req.Header.Set("X-Webhook-Signature", vec.Header)
+			rec := httptest.NewRecorder()
+			mw.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("vector %s failed: status = %d, body = %s", vec.Name, rec.Code, rec.Body.String())
+			}
+			if string(gotBody) != vec.RawBody {
+				t.Fatalf("vector %s body mismatch", vec.Name)
+			}
+			if gotVerified != "true" || gotTimestamp != "1700000000" {
+				t.Fatalf("vector %s headers verified=%q ts=%q", vec.Name, gotVerified, gotTimestamp)
+			}
+			if gotEventID != vec.EventID || gotEventType != vec.EventType {
+				t.Fatalf("vector %s metadata event_id=%q (want %q) event_type=%q (want %q)", vec.Name, gotEventID, vec.EventID, gotEventType, vec.EventType)
+			}
+		})
+	}
+}
+
 func TestConformanceGoldenWebhookVector(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -81,10 +278,6 @@ func TestConformanceGoldenWebhookVector(t *testing.T) {
 		{
 			name:   "single v1 lowercase hex",
 			header: fmt.Sprintf("t=%d,v1=%s", conformanceWebhookTimestamp, conformanceWebhookSig),
-		},
-		{
-			name:   "single v1 uppercase hex",
-			header: fmt.Sprintf("t=%d,v1=%s", conformanceWebhookTimestamp, strings.ToUpper(conformanceWebhookSig)),
 		},
 		{
 			name:   "optional ASCII spaces around comma-separated pairs",
@@ -104,6 +297,8 @@ func TestConformanceGoldenWebhookVector(t *testing.T) {
 				downstreamLen   int64
 				verifiedHeader  string
 				timestampHeader string
+				eventIDHeader   string
+				eventTypeHeader string
 			)
 			next := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 				called = true
@@ -115,12 +310,16 @@ func TestConformanceGoldenWebhookVector(t *testing.T) {
 				downstreamLen = req.ContentLength
 				verifiedHeader = req.Header.Get("X-Paymos-Verified")
 				timestampHeader = req.Header.Get("X-Paymos-Verified-Timestamp")
+				eventIDHeader = req.Header.Get("X-Paymos-Event-Id")
+				eventTypeHeader = req.Header.Get("X-Paymos-Event-Type")
 				rw.WriteHeader(http.StatusNoContent)
 			})
 
 			cfg := CreateConfig()
 			cfg.Secret = conformanceWebhookSecret
 			cfg.TimestampHeader = "X-Paymos-Verified-Timestamp"
+			cfg.EventIDHeader = "X-Paymos-Event-Id"
+			cfg.EventTypeHeader = "X-Paymos-Event-Type"
 			mw := newTestMiddleware(t, cfg, next, conformanceWebhookTimestamp)
 
 			req := httptest.NewRequest(http.MethodPost, "/webhooks/paymos", strings.NewReader(conformanceWebhookBody))
@@ -147,114 +346,8 @@ func TestConformanceGoldenWebhookVector(t *testing.T) {
 			if timestampHeader != "1700000000" {
 				t.Fatalf("timestampHeader = %q, want %q", timestampHeader, "1700000000")
 			}
-		})
-	}
-}
-
-func TestConformanceTonWebhookVectors(t *testing.T) {
-	// Pinned canonical TON webhook vectors from Paymos SDK conformance contract.
-	vectors := []struct {
-		name    string
-		header  string
-		rawBody string
-	}{
-		{
-			name:    "invoice_raw",
-			header:  "t=1700000000,v1=a4fa25190387f446a419bb30ab7e77845a420ca711044b55c4e2cc9cb0face4c",
-			rawBody: `{"event_id":"evt_invoice_raw","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","status":"paid","is_test":false,"payment":{"network":"TON","currency":"USDT","address":"0:ca6e321c7cce9ecedf0a8ca2492ec8592494aa5fb5ce0387dff96ef6af982a3e","contract_address":"0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe","expected":"10.50"}}}`,
-		},
-		{
-			name:    "withdrawal_raw",
-			header:  "t=1700000000,v1=d2ddcc287aa77e0270f4a75af04e9f4008306ad8bb6f57803e6dc706875eac26",
-			rawBody: `{"event_id":"evt_withdrawal_raw","event_type":"withdrawal.completed","version":1,"occurred_at":1700000000,"data":{"withdrawal_id":"wdr_1","status":"completed","is_test":false,"network":"TON","currency":"USDT","amount":"10.50","destination_address":"0:ca6e321c7cce9ecedf0a8ca2492ec8592494aa5fb5ce0387dff96ef6af982a3e"}}`,
-		},
-		{
-			name:    "refund_raw",
-			header:  "t=1700000000,v1=624a1fe24a1af4dbc4937b739dd56e858f38f9077b1424ada3ddcef8e77bf649",
-			rawBody: `{"event_id":"evt_refund_raw","event_type":"withdrawal.completed","version":1,"occurred_at":1700000000,"data":{"withdrawal_id":"wdr_2","invoice_id":"inv_1","mode":"overpayment","external_order_id":"refund-order-1","status":"completed","is_final":true,"is_test":false,"amount":"10.50","currency":"USDT","network":"TON","destination_address":"0:ca6e321c7cce9ecedf0a8ca2492ec8592494aa5fb5ce0387dff96ef6af982a3e","first_sender":"0:ca6e321c7cce9ecedf0a8ca2492ec8592494aa5fb5ce0387dff96ef6af982a3e","created_at":1700000000,"completed_at":1700000000}}`,
-		},
-		{
-			name:    "channel_deposit_raw",
-			header:  "t=1700000000,v1=65304a7b178cf3585bd4dbf8896e7819539aa23a66b566f12142cc0f601e304b",
-			rawBody: `{"event_id":"evt_channel_deposit_raw","event_type":"payment_channel.deposit.confirmed","version":1,"occurred_at":1700000000,"data":{"id":"pcd_1","status":"confirmed","is_test":false,"network":"TON","currency":"USDT","gross":"10.50","contract_address":"0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe","source_address":"0:ca6e321c7cce9ecedf0a8ca2492ec8592494aa5fb5ce0387dff96ef6af982a3e","destination_address":"0:ca6e321c7cce9ecedf0a8ca2492ec8592494aa5fb5ce0387dff96ef6af982a3e"}}`,
-		},
-		{
-			name:    "invoice_friendly",
-			header:  "t=1700000000,v1=443f23a357da0190dbe80a62a3543cbe31d901d94a56fbb02164b9670755b4e3",
-			rawBody: `{"event_id":"evt_invoice_friendly","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","status":"paid","is_test":false,"payment":{"network":"TON","currency":"USDT","address":"UQDKbjIcfM6ezt8KjKJJLshZJJSqX7XOA4ff-W72r5gqPuwA","contract_address":"EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs","expected":"10.50"}}}`,
-		},
-		{
-			name:    "withdrawal_friendly",
-			header:  "t=1700000000,v1=db8ec30417aa24b9f9a1fef4029d6ee9783b9c4d51fa910552f3f69f3e85f76e",
-			rawBody: `{"event_id":"evt_withdrawal_friendly","event_type":"withdrawal.completed","version":1,"occurred_at":1700000000,"data":{"withdrawal_id":"wdr_1","status":"completed","is_test":false,"network":"TON","currency":"USDT","amount":"10.50","destination_address":"UQDKbjIcfM6ezt8KjKJJLshZJJSqX7XOA4ff-W72r5gqPuwA"}}`,
-		},
-		{
-			name:    "refund_friendly",
-			header:  "t=1700000000,v1=12091805f2b1ef4272463081317ebe8397d0f435f7cc614b28f621dd76af3a1b",
-			rawBody: `{"event_id":"evt_refund_friendly","event_type":"withdrawal.completed","version":1,"occurred_at":1700000000,"data":{"withdrawal_id":"wdr_2","invoice_id":"inv_1","mode":"overpayment","external_order_id":"refund-order-1","status":"completed","is_final":true,"is_test":false,"amount":"10.50","currency":"USDT","network":"TON","destination_address":"UQDKbjIcfM6ezt8KjKJJLshZJJSqX7XOA4ff-W72r5gqPuwA","first_sender":"UQDKbjIcfM6ezt8KjKJJLshZJJSqX7XOA4ff-W72r5gqPuwA","created_at":1700000000,"completed_at":1700000000,"type":"refund","project_id":"prj_1"}}`,
-		},
-		{
-			name:    "channel_deposit_friendly",
-			header:  "t=1700000000,v1=71d49447016c1f340b666a1b9098d8389347898e1bbf0eb43dda2b72ae0908c3",
-			rawBody: `{"event_id":"evt_channel_deposit_friendly","event_type":"payment_channel.deposit.confirmed","version":1,"occurred_at":1700000000,"data":{"id":"pcd_1","status":"confirmed","is_test":false,"network":"TON","currency":"USDT","gross":"10.50","contract_address":"EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs","source_address":"UQDKbjIcfM6ezt8KjKJJLshZJJSqX7XOA4ff-W72r5gqPuwA","destination_address":"UQDKbjIcfM6ezt8KjKJJLshZJJSqX7XOA4ff-W72r5gqPuwA"}}`,
-		},
-		{
-			name:    "invoice_v1",
-			header:  "t=1700000000,v1=5c3feef93b8332f1d0bb4b66f5bfca34e9d45d6a798ecf195877c3eeefe71196",
-			rawBody: `{"event_id":"evt_invoice_v1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","status":"paid","is_test":false,"payment":{"network":"TON","currency":"USDT","address":"0:ca6e321c7cce9ecedf0a8ca2492ec8592494aa5fb5ce0387dff96ef6af982a3e","contract_address":"0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe","expected":"10.50"}}}`,
-		},
-		{
-			name:    "withdrawal_v1",
-			header:  "t=1700000000,v1=fdbbc099095180b35f8939c8021bf73158cb3d2c99cf478b89ce7fd860447c63",
-			rawBody: `{"event_id":"evt_withdrawal_v1","event_type":"withdrawal.completed","version":1,"occurred_at":1700000000,"data":{"withdrawal_id":"wdr_1","status":"completed","is_test":false,"network":"TON","currency":"USDT","amount":"10.50","destination_address":"0:ca6e321c7cce9ecedf0a8ca2492ec8592494aa5fb5ce0387dff96ef6af982a3e"}}`,
-		},
-		{
-			name:    "refund_v1",
-			header:  "t=1700000000,v1=64ea37ea6428a281e13bc1edb5965f9b826f7fdbce04e859548cbf0f5989dbba",
-			rawBody: `{"event_id":"evt_refund_v1","event_type":"withdrawal.completed","version":1,"occurred_at":1700000000,"data":{"withdrawal_id":"wdr_2","invoice_id":"inv_1","type":"refund","status":"completed","is_test":false,"network":"TON","currency":"USDT","amount":"10.50","destination_address":"0:ca6e321c7cce9ecedf0a8ca2492ec8592494aa5fb5ce0387dff96ef6af982a3e","first_sender":"0:ca6e321c7cce9ecedf0a8ca2492ec8592494aa5fb5ce0387dff96ef6af982a3e"}}`,
-		},
-		{
-			name:    "channel_deposit_v1",
-			header:  "t=1700000000,v1=26171784044cbce51177d844f98bd4dff1ccb33f7ea9be273ee5a266eb396557",
-			rawBody: `{"event_id":"evt_channel_deposit_v1","event_type":"payment_channel.deposit.confirmed","version":1,"occurred_at":1700000000,"data":{"id":"pcd_1","status":"confirmed","is_test":false,"network":"TON","currency":"USDT","gross":"10.50","contract_address":"0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe","source_address":"0:ca6e321c7cce9ecedf0a8ca2492ec8592494aa5fb5ce0387dff96ef6af982a3e","destination_address":"0:ca6e321c7cce9ecedf0a8ca2492ec8592494aa5fb5ce0387dff96ef6af982a3e"}}`,
-		},
-		{
-			name:    "invoice_v2",
-			header:  "t=1700000000,v1=b8aab224da702b154a069dd39a1c0ffa2bc3b5670436f577fe46e7a7d57e7bea",
-			rawBody: `{"event_id":"evt_invoice_v2","event_type":"invoice.paid","version":2,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","status":"paid","is_test":false,"payment":{"network":"TON","currency":"USDT","address":"UQDKbjIcfM6ezt8KjKJJLshZJJSqX7XOA4ff-W72r5gqPuwA","contract_address":"EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs","expected":"10.50"}}}`,
-		},
-		{
-			name:    "withdrawal_v2",
-			header:  "t=1700000000,v1=188597aa50246e9c4906d31728643cc9c539c1e4bdec083cd0a312a305882fc5",
-			rawBody: `{"event_id":"evt_withdrawal_v2","event_type":"withdrawal.completed","version":2,"occurred_at":1700000000,"data":{"withdrawal_id":"wdr_1","status":"completed","is_test":false,"network":"TON","currency":"USDT","amount":"10.50","destination_address":"UQDKbjIcfM6ezt8KjKJJLshZJJSqX7XOA4ff-W72r5gqPuwA"}}`,
-		},
-		{
-			name:    "refund_v2",
-			header:  "t=1700000000,v1=7a9ebb281ce92c8e2e3860f5111ba39400ca62b7ca1433d83d541381c1508276",
-			rawBody: `{"event_id":"evt_refund_v2","event_type":"withdrawal.completed","version":2,"occurred_at":1700000000,"data":{"withdrawal_id":"wdr_2","invoice_id":"inv_1","type":"refund","status":"completed","is_test":false,"network":"TON","currency":"USDT","amount":"10.50","destination_address":"UQDKbjIcfM6ezt8KjKJJLshZJJSqX7XOA4ff-W72r5gqPuwA","first_sender":"UQDKbjIcfM6ezt8KjKJJLshZJJSqX7XOA4ff-W72r5gqPuwA"}}`,
-		},
-		{
-			name:    "channel_deposit_v2",
-			header:  "t=1700000000,v1=97136e2e98719857858cae4a2db9cdc3a4592b8fd45d0b064f81192ecc1d732f",
-			rawBody: `{"event_id":"evt_channel_deposit_v2","event_type":"payment_channel.deposit.confirmed","version":2,"occurred_at":1700000000,"data":{"id":"pcd_1","status":"confirmed","is_test":false,"network":"TON","currency":"USDT","gross":"10.50","contract_address":"EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs","source_address":"UQDKbjIcfM6ezt8KjKJJLshZJJSqX7XOA4ff-W72r5gqPuwA","destination_address":"UQDKbjIcfM6ezt8KjKJJLshZJJSqX7XOA4ff-W72r5gqPuwA"}}`,
-		},
-	}
-
-	cfg := CreateConfig()
-	cfg.Secret = "whsec_sdk_fixture"
-	next := http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
-		rw.WriteHeader(http.StatusOK)
-	})
-	mw := newTestMiddleware(t, cfg, next, 1700000000)
-
-	for _, vec := range vectors {
-		t.Run(vec.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, "/webhooks/paymos", strings.NewReader(vec.rawBody))
-			req.Header.Set("X-Webhook-Signature", vec.header)
-			rec := httptest.NewRecorder()
-			mw.ServeHTTP(rec, req)
-			if rec.Code != http.StatusOK {
-				t.Fatalf("vector %s failed: status = %d, body = %s", vec.name, rec.Code, rec.Body.String())
+			if eventIDHeader != "evt_123" || eventTypeHeader != "invoice.paid" {
+				t.Fatalf("event metadata headers id=%q type=%q, want evt_123 / invoice.paid", eventIDHeader, eventTypeHeader)
 			}
 		})
 	}
@@ -263,19 +356,20 @@ func TestConformanceTonWebhookVectors(t *testing.T) {
 func TestSecretRotationMultipleSecrets(t *testing.T) {
 	cfg := CreateConfig()
 	cfg.Secret = "whsec_primary_active"
+	cfg.PreviousSecret = "whsec_previous_slot"
 	cfg.Secrets = []string{"whsec_primary_active", "whsec_previous_rotating", "opaque-secret-value"}
 
 	next := http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
 		rw.WriteHeader(http.StatusOK)
 	})
 	mw := newTestMiddleware(t, cfg, next, conformanceWebhookTimestamp)
-	if len(mw.secrets) != 3 {
-		t.Fatalf("expected 3 deduplicated secrets, got %d", len(mw.secrets))
+	if len(mw.secrets) != 4 {
+		t.Fatalf("expected 4 deduplicated secrets, got %d", len(mw.secrets))
 	}
 
 	body := []byte(`{"event_id":"evt_rot","event_type":"invoice.paid"}`)
 
-	for _, secret := range []string{"whsec_primary_active", "whsec_previous_rotating", "opaque-secret-value"} {
+	for _, secret := range []string{"whsec_primary_active", "whsec_previous_slot", "whsec_previous_rotating", "opaque-secret-value"} {
 		sig := computeTestWebhookSig(secret, conformanceWebhookTimestamp, body)
 		req := httptest.NewRequest(http.MethodPost, "/webhooks", bytes.NewReader(body))
 		req.Header.Set("X-Webhook-Signature", fmt.Sprintf("t=%d,v1=%s", conformanceWebhookTimestamp, sig))
@@ -297,7 +391,7 @@ func TestSecretRotationMultipleSecrets(t *testing.T) {
 	}
 }
 
-func TestTimestampReplayWindowBoundaries(t *testing.T) {
+func TestTimestampReplayWindowBoundariesAndOverflow(t *testing.T) {
 	body := []byte(conformanceWebhookBody)
 	next := http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
 		rw.WriteHeader(http.StatusOK)
@@ -319,6 +413,8 @@ func TestTimestampReplayWindowBoundaries(t *testing.T) {
 		{"minimum skew 1s exceeded", 1700000002, 1700000000, 1, http.StatusUnauthorized},
 		{"maximum skew 86400s exact", 1700086400, 1700000000, 86400, http.StatusOK},
 		{"maximum skew 86400s exceeded", 1700086401, 1700000000, 86400, http.StatusUnauthorized},
+		{"max int64 timestamp overflow safe rejection", 1700000000, math.MaxInt64, 300, http.StatusUnauthorized},
+		{"max int64 exact clock match", math.MaxInt64, math.MaxInt64, 300, http.StatusOK},
 	}
 
 	for _, tc := range cases {
@@ -339,9 +435,16 @@ func TestTimestampReplayWindowBoundaries(t *testing.T) {
 			}
 		})
 	}
+
+	if withinTimestampSkew(-1, 1700000000, 300) {
+		t.Fatal("negative nowUnix must be rejected")
+	}
+	if withinTimestampSkew(0, math.MaxInt64, 300) {
+		t.Fatal("huge skew from epoch 0 to MaxInt64 must be rejected")
+	}
 }
 
-func TestBodyPreservationBinaryEmptyAndGetBody(t *testing.T) {
+func TestBodyPreservationBinaryEmptyAndFramingHeaders(t *testing.T) {
 	cases := []struct {
 		name    string
 		body    []byte
@@ -371,10 +474,12 @@ func TestBodyPreservationBinaryEmptyAndGetBody(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var (
-				gotFirst  []byte
-				gotSecond []byte
-				gotLen    int64
-				gotTE     []string
+				gotFirst    []byte
+				gotSecond   []byte
+				gotLen      int64
+				gotTE       []string
+				gotTEHeader string
+				gotCLHeader string
 			)
 			next := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 				var err error
@@ -384,6 +489,8 @@ func TestBodyPreservationBinaryEmptyAndGetBody(t *testing.T) {
 				}
 				gotLen = req.ContentLength
 				gotTE = req.TransferEncoding
+				gotTEHeader = req.Header.Get("Transfer-Encoding")
+				gotCLHeader = req.Header.Get("Content-Length")
 				if req.GetBody == nil {
 					t.Errorf("expected req.GetBody to be set")
 				} else {
@@ -417,6 +524,7 @@ func TestBodyPreservationBinaryEmptyAndGetBody(t *testing.T) {
 			if tc.chunked {
 				req.ContentLength = -1
 				req.TransferEncoding = []string{"chunked"}
+				req.Header.Set("Transfer-Encoding", "chunked")
 			}
 			sig := computeTestWebhookSig(conformanceWebhookSecret, conformanceWebhookTimestamp, tc.body)
 			req.Header.Set("X-Webhook-Signature", fmt.Sprintf("t=%d,v1=%s", conformanceWebhookTimestamp, sig))
@@ -436,8 +544,93 @@ func TestBodyPreservationBinaryEmptyAndGetBody(t *testing.T) {
 			if gotLen != int64(len(tc.body)) {
 				t.Fatalf("ContentLength = %d, want %d", gotLen, len(tc.body))
 			}
-			if len(gotTE) != 0 {
-				t.Fatalf("TransferEncoding = %v, want empty", gotTE)
+			if len(gotTE) != 0 || gotTEHeader != "" {
+				t.Fatalf("TransferEncoding = %v / header=%q, want empty", gotTE, gotTEHeader)
+			}
+			if gotCLHeader != strconv.Itoa(len(tc.body)) {
+				t.Fatalf("Content-Length header = %q, want %d", gotCLHeader, len(tc.body))
+			}
+		})
+	}
+}
+
+func TestEventMetadataExtractionHardening(t *testing.T) {
+	cases := []struct {
+		name     string
+		body     []byte
+		wantID   string
+		wantType string
+	}{
+		{
+			name:     "valid JSON object",
+			body:     []byte(`{"event_id":"evt_abc123","event_type":"invoice.paid"}`),
+			wantID:   "evt_abc123",
+			wantType: "invoice.paid",
+		},
+		{
+			name:     "non-JSON binary payload succeeds without setting metadata",
+			body:     []byte{0xff, 0x00, 0x01, 0x02},
+			wantID:   "",
+			wantType: "",
+		},
+		{
+			name:     "JSON array ignored cleanly",
+			body:     []byte(`["not","an","object"]`),
+			wantID:   "",
+			wantType: "",
+		},
+		{
+			name:     "non-string event_id ignored while valid event_type forwarded",
+			body:     []byte(`{"event_id":12345,"event_type":"withdrawal.completed"}`),
+			wantID:   "",
+			wantType: "withdrawal.completed",
+		},
+		{
+			name:     "CRLF and control characters rejected from metadata headers",
+			body:     []byte("{\"event_id\":\"evt_1\\r\\nX-Evil: 1\",\"event_type\":\"invoice\\npaid\"}"),
+			wantID:   "",
+			wantType: "",
+		},
+		{
+			name:     "leading or trailing whitespace rejected",
+			body:     []byte(`{"event_id":" evt_1","event_type":"invoice.paid "}`),
+			wantID:   "",
+			wantType: "",
+		},
+		{
+			name:     "non-ASCII and overlong >128 bytes rejected",
+			body:     []byte(`{"event_id":"` + strings.Repeat("a", 129) + `","event_type":"invoice.paid\u00e9"}`),
+			wantID:   "",
+			wantType: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotID, gotType string
+			next := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+				gotID = req.Header.Get("X-Paymos-Event-Id")
+				gotType = req.Header.Get("X-Paymos-Event-Type")
+				rw.WriteHeader(http.StatusOK)
+			})
+			cfg := CreateConfig()
+			cfg.Secret = conformanceWebhookSecret
+			cfg.EventIDHeader = "X-Paymos-Event-Id"
+			cfg.EventTypeHeader = "X-Paymos-Event-Type"
+			mw := newTestMiddleware(t, cfg, next, conformanceWebhookTimestamp)
+
+			req := httptest.NewRequest(http.MethodPost, "/webhooks", bytes.NewReader(tc.body))
+			req.Header.Set("X-Paymos-Event-Id", "spoofed_id")
+			req.Header.Set("X-Paymos-Event-Type", "spoofed_type")
+			req.Header.Set("X-Webhook-Signature", fmt.Sprintf("t=%d,v1=%s", conformanceWebhookTimestamp, computeTestWebhookSig(conformanceWebhookSecret, conformanceWebhookTimestamp, tc.body)))
+			rec := httptest.NewRecorder()
+			mw.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+			if gotID != tc.wantID || gotType != tc.wantType {
+				t.Fatalf("got id=%q type=%q, want id=%q type=%q", gotID, gotType, tc.wantID, tc.wantType)
 			}
 		})
 	}
@@ -529,6 +722,7 @@ func TestByteIdentical401AcrossAllFailureModes(t *testing.T) {
 		{"int64 overflow timestamp", conformanceWebhookBody, []string{"t=9999999999999999999,v1=" + conformanceWebhookSig}, false},
 		{"20-digit timestamp", conformanceWebhookBody, []string{"t=12345678901234567890,v1=" + conformanceWebhookSig}, false},
 		{"missing v1", conformanceWebhookBody, []string{"t=1700000000,v2=deadbeef"}, false},
+		{"v1 uppercase hex rejected", conformanceWebhookBody, []string{"t=1700000000,v1=" + strings.ToUpper(conformanceWebhookSig)}, false},
 		{"v1 too short (63 hex)", conformanceWebhookBody, []string{"t=1700000000,v1=" + conformanceWebhookSig[:63]}, false},
 		{"v1 too long (65 hex)", conformanceWebhookBody, []string{"t=1700000000,v1=" + conformanceWebhookSig + "a"}, false},
 		{"v1 non-hex", conformanceWebhookBody, []string{"t=1700000000,v1=" + strings.Repeat("g", 64)}, false},
@@ -581,10 +775,12 @@ func TestByteIdentical401AcrossAllFailureModes(t *testing.T) {
 }
 
 func TestHeaderSpoofingPrevention(t *testing.T) {
-	t.Run("spoofed verified headers stripped on invalid signature", func(t *testing.T) {
+	t.Run("spoofed verified and metadata headers stripped on invalid signature", func(t *testing.T) {
 		cfg := CreateConfig()
 		cfg.Secret = conformanceWebhookSecret
 		cfg.TimestampHeader = "X-Paymos-Verified-Timestamp"
+		cfg.EventIDHeader = "X-Paymos-Event-Id"
+		cfg.EventTypeHeader = "X-Paymos-Event-Type"
 
 		next := http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
 			t.Error("next handler must not run on invalid signature")
@@ -596,6 +792,8 @@ func TestHeaderSpoofingPrevention(t *testing.T) {
 		req.Header.Set("X-Paymos-Verified", "true")
 		req.Header["x-paymos-verified"] = []string{"true"}
 		req.Header.Set("X-Paymos-Verified-Timestamp", "9999999999")
+		req.Header.Set("X-Paymos-Event-Id", "evt_spoofed")
+		req.Header.Set("X-Paymos-Event-Type", "invoice.paid")
 		rec := httptest.NewRecorder()
 
 		mw.ServeHTTP(rec, req)
@@ -603,48 +801,55 @@ func TestHeaderSpoofingPrevention(t *testing.T) {
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("status = %d, want 401", rec.Code)
 		}
-		if len(headerValuesCaseInsensitive(req.Header, "X-Paymos-Verified")) != 0 {
-			t.Fatalf("spoofed X-Paymos-Verified header was not stripped: %v", req.Header)
-		}
-		if len(headerValuesCaseInsensitive(req.Header, "X-Paymos-Verified-Timestamp")) != 0 {
-			t.Fatalf("spoofed timestamp header was not stripped: %v", req.Header)
+		for _, hdr := range []string{"X-Paymos-Verified", "X-Paymos-Verified-Timestamp", "X-Paymos-Event-Id", "X-Paymos-Event-Type"} {
+			if len(headerValuesCaseInsensitive(req.Header, hdr)) != 0 {
+				t.Fatalf("spoofed %s header was not stripped: %v", hdr, req.Header)
+			}
 		}
 	})
 
 	t.Run("spoofed verified headers stripped on 405 method rejection", func(t *testing.T) {
 		cfg := CreateConfig()
 		cfg.Secret = conformanceWebhookSecret
+		cfg.EventIDHeader = "X-Paymos-Event-Id"
 		mw := newTestMiddleware(t, cfg, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), conformanceWebhookTimestamp)
 
 		req := httptest.NewRequest(http.MethodGet, "/webhooks", nil)
 		req.Header["x-paymos-verified"] = []string{"true"}
+		req.Header["x-paymos-event-id"] = []string{"evt_spoof"}
 		rec := httptest.NewRecorder()
 		mw.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusMethodNotAllowed {
 			t.Fatalf("status = %d, want 405", rec.Code)
 		}
-		if len(headerValuesCaseInsensitive(req.Header, "X-Paymos-Verified")) != 0 {
-			t.Fatal("spoofed verified header was not stripped before method check")
+		if len(headerValuesCaseInsensitive(req.Header, "X-Paymos-Verified")) != 0 || len(headerValuesCaseInsensitive(req.Header, "X-Paymos-Event-Id")) != 0 {
+			t.Fatal("spoofed headers were not stripped before method check")
 		}
 	})
 
 	t.Run("spoofed verified headers overwritten after valid signature", func(t *testing.T) {
-		var gotVerified, gotTs string
+		var gotVerified, gotTs, gotID, gotType string
 		next := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 			gotVerified = req.Header.Get("X-Paymos-Verified")
 			gotTs = req.Header.Get("X-Paymos-Verified-Timestamp")
+			gotID = req.Header.Get("X-Paymos-Event-Id")
+			gotType = req.Header.Get("X-Paymos-Event-Type")
 			rw.WriteHeader(http.StatusOK)
 		})
 
 		cfg := CreateConfig()
 		cfg.Secret = conformanceWebhookSecret
 		cfg.TimestampHeader = "X-Paymos-Verified-Timestamp"
+		cfg.EventIDHeader = "X-Paymos-Event-Id"
+		cfg.EventTypeHeader = "X-Paymos-Event-Type"
 		mw := newTestMiddleware(t, cfg, next, conformanceWebhookTimestamp)
 
 		req := httptest.NewRequest(http.MethodPost, "/webhooks", strings.NewReader(conformanceWebhookBody))
 		req.Header.Set("X-Paymos-Verified", "evil")
 		req.Header.Set("X-Paymos-Verified-Timestamp", "9999999999")
+		req.Header.Set("X-Paymos-Event-Id", "evil_id")
+		req.Header.Set("X-Paymos-Event-Type", "evil_type")
 		req.Header.Set("X-Webhook-Signature", conformanceWebhookHeader)
 		rec := httptest.NewRecorder()
 
@@ -653,15 +858,12 @@ func TestHeaderSpoofingPrevention(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200", rec.Code)
 		}
-		if gotVerified != "true" {
-			t.Fatalf("X-Paymos-Verified = %q, want %q", gotVerified, "true")
-		}
-		if gotTs != "1700000000" {
-			t.Fatalf("X-Paymos-Verified-Timestamp = %q, want %q", gotTs, "1700000000")
+		if gotVerified != "true" || gotTs != "1700000000" || gotID != "evt_123" || gotType != "invoice.paid" {
+			t.Fatalf("got verified=%q ts=%q id=%q type=%q", gotVerified, gotTs, gotID, gotType)
 		}
 	})
 
-	t.Run("default empty TimestampHeader adds no timestamp header", func(t *testing.T) {
+	t.Run("default empty optional headers add only X-Paymos-Verified", func(t *testing.T) {
 		var gotHeaders http.Header
 		next := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 			gotHeaders = req.Header.Clone()
@@ -683,8 +885,8 @@ func TestHeaderSpoofingPrevention(t *testing.T) {
 		if gotHeaders.Get("X-Paymos-Verified") != "true" {
 			t.Fatalf("X-Paymos-Verified = %q, want true", gotHeaders.Get("X-Paymos-Verified"))
 		}
-		if gotHeaders.Get("X-Paymos-Verified-Timestamp") != "" {
-			t.Fatal("unexpected timestamp header set when TimestampHeader is empty")
+		if gotHeaders.Get("X-Paymos-Verified-Timestamp") != "" || gotHeaders.Get("X-Paymos-Event-Id") != "" || gotHeaders.Get("X-Paymos-Event-Type") != "" {
+			t.Fatal("unexpected optional headers set when disabled")
 		}
 	})
 
@@ -733,7 +935,7 @@ func TestHeaderSpoofingPrevention(t *testing.T) {
 		}
 	})
 
-	t.Run("Connection header tokens targeting verified and timestamp headers are scrubbed while preserving keep-alive", func(t *testing.T) {
+	t.Run("Connection header tokens targeting managed headers are scrubbed while preserving keep-alive", func(t *testing.T) {
 		var (
 			gotConn     []string
 			gotVerified string
@@ -749,11 +951,12 @@ func TestHeaderSpoofingPrevention(t *testing.T) {
 		cfg := CreateConfig()
 		cfg.Secret = conformanceWebhookSecret
 		cfg.TimestampHeader = "X-Paymos-Verified-Timestamp"
+		cfg.EventIDHeader = "X-Paymos-Event-Id"
 		mw := newTestMiddleware(t, cfg, next, conformanceWebhookTimestamp)
 
 		req := httptest.NewRequest(http.MethodPost, "/webhooks", strings.NewReader(conformanceWebhookBody))
 		req.Header.Set("X-Webhook-Signature", conformanceWebhookHeader)
-		req.Header.Set("Connection", "keep-alive, X-Paymos-Verified, x-paymos-verified-timestamp")
+		req.Header.Set("Connection", "keep-alive, X-Paymos-Verified, x-paymos-verified-timestamp, X-Paymos-Event-Id")
 		rec := httptest.NewRecorder()
 		mw.ServeHTTP(rec, req)
 
@@ -768,7 +971,7 @@ func TestHeaderSpoofingPrevention(t *testing.T) {
 		}
 	})
 
-	t.Run("Connection header removed completely when only verified header tokens present", func(t *testing.T) {
+	t.Run("Connection header removed completely when only managed header tokens present", func(t *testing.T) {
 		var gotConn []string
 		next := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 			gotConn = headerValuesCaseInsensitive(req.Header, "Connection")
@@ -835,7 +1038,7 @@ func (f *failingReadCloser) Close() error {
 	return nil
 }
 
-func TestBodySizeLimitsAndReadErrors(t *testing.T) {
+func TestBodySizeLimitsReadErrorsAndFailClosed(t *testing.T) {
 	const limit = int64(64)
 
 	cfg := CreateConfig()
@@ -899,6 +1102,27 @@ func TestBodySizeLimitsAndReadErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("preceding http.MaxBytesReader maps to 413 RFC 9457", func(t *testing.T) {
+		body := bytes.Repeat([]byte("z"), 32)
+		req := httptest.NewRequest(http.MethodPost, "/webhooks", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		req.Body = http.MaxBytesReader(rec, req.Body, 16)
+		req.ContentLength = -1
+		mw.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413", rec.Code)
+		}
+		assertSecurityHeaders(t, rec)
+		var p problemResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
+			t.Fatalf("invalid problem JSON: %v", err)
+		}
+		if p.Code != "payload_too_large" {
+			t.Fatalf("code = %q, want payload_too_large", p.Code)
+		}
+	})
+
 	t.Run("nil body with ContentLength exceeding limit returns 413", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/webhooks", nil)
 		req.Body = nil
@@ -946,6 +1170,33 @@ func TestBodySizeLimitsAndReadErrors(t *testing.T) {
 			t.Fatalf("status = %d, want 400", rec.Code)
 		}
 		assertSecurityHeaders(t, rec)
+	})
+
+	t.Run("uninitialized and out-of-bounds handler fails closed with 500", func(t *testing.T) {
+		var uninit PaymosWebhook
+		req := httptest.NewRequest(http.MethodPost, "/webhooks", strings.NewReader(`{}`))
+		rec := httptest.NewRecorder()
+		uninit.ServeHTTP(rec, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("uninitialized status = %d, want 500", rec.Code)
+		}
+		assertSecurityHeaders(t, rec)
+		var p problemResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
+			t.Fatalf("invalid problem JSON: %v", err)
+		}
+		if p.Code != "misconfigured_middleware" {
+			t.Fatalf("code = %q, want misconfigured_middleware", p.Code)
+		}
+
+		corrupted := *mw
+		corrupted.maxBodyBytes = math.MaxInt64
+		rec2 := httptest.NewRecorder()
+		req2 := httptest.NewRequest(http.MethodPost, "/webhooks", strings.NewReader(`{}`))
+		corrupted.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusInternalServerError {
+			t.Fatalf("corrupted status = %d, want 500", rec2.Code)
+		}
 	})
 }
 
@@ -1030,7 +1281,7 @@ func TestConfigValidationFailClosed(t *testing.T) {
 		mutate func(*Config)
 		leak   string
 	}{
-		{"empty secrets", func(c *Config) { c.Secret = ""; c.Secrets = nil }, ""},
+		{"empty secrets", func(c *Config) { c.Secret = ""; c.PreviousSecret = ""; c.Secrets = nil }, ""},
 		{"whitespace-only secret", func(c *Config) { c.Secret = "   " }, ""},
 		{"leading space secret", func(c *Config) { c.Secret = " whsec_abc123" }, "whsec_abc123"},
 		{"trailing space secret", func(c *Config) { c.Secret = "whsec_abc123 " }, "whsec_abc123"},
@@ -1040,6 +1291,7 @@ func TestConfigValidationFailClosed(t *testing.T) {
 		{"DEL in secret", func(c *Config) { c.Secret = "whsec_abc\x7f123" }, "whsec_abc"},
 		{"C1 control in secret", func(c *Config) { c.Secret = "whsec_abc\u0085123" }, "whsec_abc"},
 		{"invalid UTF-8 in secret", func(c *Config) { c.Secret = "whsec_\xff\xfe" }, "whsec_"},
+		{"invalid previousSecret", func(c *Config) { c.PreviousSecret = "pk_live_oops" }, "pk_live_oops"},
 		{"empty entry inside secrets slice", func(c *Config) { c.Secrets = []string{""} }, ""},
 		{"bare whsec_ prefix", func(c *Config) { c.Secret = "whsec_" }, ""},
 		{"bare whsec_live_ prefix", func(c *Config) { c.Secret = "whsec_live_" }, ""},
@@ -1052,6 +1304,7 @@ func TestConfigValidationFailClosed(t *testing.T) {
 		{"rk_test_ payout key rejected", func(c *Config) { c.Secret = "rk_test_1234567890" }, "rk_test_1234567890"},
 		{"sk_live_ secret key rejected", func(c *Config) { c.Secret = "sk_live_1234567890" }, "sk_live_1234567890"},
 		{"sk_test_ secret key rejected", func(c *Config) { c.Secret = "sk_test_1234567890" }, "sk_test_1234567890"},
+		{"wgt_ widget token rejected", func(c *Config) { c.Secret = "wgt_1234567890" }, "wgt_1234567890"},
 		{"uppercase PK_LIVE_ rejected", func(c *Config) { c.Secret = "PK_LIVE_1234567890" }, "PK_LIVE_1234567890"},
 		{"too many secrets (>16)", func(c *Config) {
 			c.Secret = ""
@@ -1097,6 +1350,16 @@ func TestConfigValidationFailClosed(t *testing.T) {
 		{"timestampHeader Keep-Alive forbidden", func(c *Config) { c.TimestampHeader = "Keep-Alive" }, ""},
 		{"timestampHeader Proxy-Connection forbidden", func(c *Config) { c.TimestampHeader = "Proxy-Connection" }, ""},
 		{"timestampHeader Proxy-Authenticate forbidden", func(c *Config) { c.TimestampHeader = "Proxy-Authenticate" }, ""},
+		{"eventIdHeader collides with verifiedHeader", func(c *Config) { c.EventIDHeader = "X-Paymos-Verified" }, ""},
+		{"eventIdHeader collides with timestampHeader", func(c *Config) {
+			c.TimestampHeader = "X-Paymos-Verified-Timestamp"
+			c.EventIDHeader = "x-paymos-verified-timestamp"
+		}, ""},
+		{"eventTypeHeader collides with eventIdHeader", func(c *Config) {
+			c.EventIDHeader = "X-Paymos-Event-Id"
+			c.EventTypeHeader = "x-paymos-event-id"
+		}, ""},
+		{"eventTypeHeader Authorization forbidden", func(c *Config) { c.EventTypeHeader = "Authorization" }, ""},
 		{"empty allowedMethods", func(c *Config) { c.AllowedMethods = nil }, ""},
 		{"empty method token", func(c *Config) { c.AllowedMethods = []string{""} }, ""},
 		{"space in method token", func(c *Config) { c.AllowedMethods = []string{"POST "} }, ""},
@@ -1122,11 +1385,52 @@ func TestConfigValidationFailClosed(t *testing.T) {
 }
 
 func TestTraefikTestDataManifestConfig(t *testing.T) {
+	raw, err := os.ReadFile(".traefik.yml")
+	if err != nil {
+		t.Fatalf("failed reading .traefik.yml: %v", err)
+	}
 	cfg := CreateConfig()
-	cfg.Secret = "whsec_test_example_secret"
-	cfg.MaxTimestampSkewSeconds = 300
-	cfg.MaxBodyBytes = 1048576
-	cfg.VerifiedHeader = "X-Paymos-Verified"
+	inTestData := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "testData:" {
+			inTestData = true
+			continue
+		}
+		if !inTestData || trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+			break
+		}
+		parts := strings.SplitN(trimmed, ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		key := strings.TrimSpace(parts[0])
+		val := strings.Trim(strings.TrimSpace(parts[1]), `"'`)
+		switch key {
+		case "secret":
+			cfg.Secret = val
+		case "maxTimestampSkewSeconds":
+			v, parseErr := strconv.ParseInt(val, 10, 64)
+			if parseErr != nil {
+				t.Fatalf("invalid maxTimestampSkewSeconds in .traefik.yml: %v", parseErr)
+			}
+			cfg.MaxTimestampSkewSeconds = v
+		case "maxBodyBytes":
+			v, parseErr := strconv.ParseInt(val, 10, 64)
+			if parseErr != nil {
+				t.Fatalf("invalid maxBodyBytes in .traefik.yml: %v", parseErr)
+			}
+			cfg.MaxBodyBytes = v
+		case "verifiedHeader":
+			cfg.VerifiedHeader = val
+		}
+	}
+	if cfg.Secret == "" {
+		t.Fatal("failed to parse testData.secret from .traefik.yml")
+	}
 
 	next := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		if req.Header.Get("X-Paymos-Verified") != "true" {
@@ -1161,12 +1465,41 @@ func TestTraefikTestDataManifestConfig(t *testing.T) {
 	}
 }
 
+func TestSignRequestValidation(t *testing.T) {
+	if _, err := SignRequest("wgt_public", "sk_test", "GET", "/v1/time", "", nil, 1700000000); err == nil {
+		t.Fatal("expected wgt_ rejection")
+	}
+	if _, err := SignRequest("pk_test_key", "sk_test", "GET", "/v1/time", "?", nil, 1700000000); err == nil {
+		t.Fatal("expected bare '?' query rejection")
+	}
+	if _, err := SignRequest("pk_test_key", "sk_test", "GET", "v1/time", "", nil, 1700000000); err == nil {
+		t.Fatal("expected relative path rejection")
+	}
+	if _, err := SignRequest("pk_test_key", "sk_test", "GET", "/v1/time", "", nil, 0); err == nil {
+		t.Fatal("expected zero timestamp rejection")
+	}
+	if _, err := SignRequest("pk_test_key:bad", "sk_test", "GET", "/v1/time", "", nil, 1700000000); err == nil {
+		t.Fatal("expected colon in API key rejection")
+	}
+	if _, err := SignRequest("pk_test_key", "sk_test\n", "GET", "/v1/time", "", nil, 1700000000); err == nil {
+		t.Fatal("expected newline in API secret rejection")
+	}
+	if _, err := SignRequest("pk_test_key", "sk_test", "BAD METHOD", "/v1/time", "", nil, 1700000000); err == nil {
+		t.Fatal("expected invalid HTTP method rejection")
+	}
+	if ts, ok := VerifyWebhookHeader(conformanceWebhookHeader, []byte(conformanceWebhookBody), []string{conformanceWebhookSecret}, 1700000000, 0); ok || ts != 0 {
+		t.Fatal("expected zero skew rejection in VerifyWebhookHeader")
+	}
+}
+
 func TestConcurrentServeHTTP(t *testing.T) {
 	cfg := CreateConfig()
 	cfg.Secret = conformanceWebhookSecret
-	cfg.Secrets = []string{"whsec_secondary_concurrent"}
+	cfg.PreviousSecret = "whsec_secondary_concurrent"
 	cfg.MaxBodyBytes = 4096
 	cfg.TimestampHeader = "X-Paymos-Verified-Timestamp"
+	cfg.EventIDHeader = "X-Paymos-Event-Id"
+	cfg.EventTypeHeader = "X-Paymos-Event-Type"
 
 	next := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		data, err := io.ReadAll(req.Body)
@@ -1203,7 +1536,7 @@ func TestConcurrentServeHTTP(t *testing.T) {
 					}
 				case 1:
 					// Valid secondary secret
-					body := []byte(fmt.Sprintf(`{"worker":%d,"iter":%d}`, workerID, i))
+					body := []byte(fmt.Sprintf(`{"event_id":"evt_%d_%d","event_type":"invoice.paid"}`, workerID, i))
 					sig := computeTestWebhookSig("whsec_secondary_concurrent", conformanceWebhookTimestamp, body)
 					req := httptest.NewRequest(http.MethodPost, "/webhooks", bytes.NewReader(body))
 					req.Header.Set("X-Webhook-Signature", fmt.Sprintf("t=%d,v1=%s", conformanceWebhookTimestamp, sig))

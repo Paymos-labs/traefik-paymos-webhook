@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   test:
-    name: Go ${{ matrix.go-version }} & Yaegi
+    name: Go ${{ matrix.go-version }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -21,6 +21,7 @@ jobs:
         go-version:
           - "1.22"
           - "1.23"
+          - "1.24"
 
     steps:
       - name: Checkout
@@ -56,6 +57,21 @@ jobs:
       - name: Run unit tests with race detector
         run: go test -race -count=1 -v ./...
 
+  yaegi:
+    name: Traefik Yaegi Interpreter Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: false
+
       - name: Run full test suite under Traefik Yaegi interpreter
         run: go run github.com/traefik/yaegi/cmd/yaegi@v0.16.3 test -v .
 
@@ -66,7 +82,7 @@ jobs:
           trap 'rm -rf "$SMOKE_DIR"' EXIT
           PLUGIN_DIR="$SMOKE_DIR/gopath/src/github.com/Paymos-labs/traefik-paymos-webhook"
           mkdir -p "$PLUGIN_DIR" "$SMOKE_DIR/runner"
-          cp paymos_webhook.go go.mod .traefik.yml "$PLUGIN_DIR/"
+          cp paymos_webhook.go signing.go go.mod .traefik.yml "$PLUGIN_DIR/"
           cp -r .assets "$PLUGIN_DIR/"
 
           cat > "$SMOKE_DIR/runner/go.mod" <<'EOF'

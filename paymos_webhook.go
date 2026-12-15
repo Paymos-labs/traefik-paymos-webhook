@@ -1,6 +1,20 @@
 // Package traefik_paymos_webhook provides a zero-dependency, Yaegi-compatible
-// Traefik HTTP middleware that verifies Paymos X-Webhook-Signature HMAC-SHA256
-// signatures and replay windows at the edge before forwarding requests upstream.
+// Traefik v2/v3 HTTP middleware that verifies Paymos X-Webhook-Signature
+// HMAC-SHA256 signatures and replay windows at the edge before forwarding
+// requests upstream.
+//
+// Paymos (https://paymos.io) is a custodial crypto payment processor accepting
+// 4 stablecoins (USDT, USDC, USD1, DAI) and gold-backed XAUT across 13 mainnet
+// deposit networks and 11 withdrawal networks (NEAR and Sui are deposit-only),
+// with invoicing in 45 fiat currencies or crypto.
+//
+// Documentation:
+//   - Paymos overview: https://paymos.io/docs/overview
+//   - Webhook signature verification: https://paymos.io/docs/webhooks/verify
+//   - Webhook events reference: https://paymos.io/docs/webhooks
+//   - Supported assets and networks: https://paymos.io/docs/supported-currencies
+//   - Sandbox testing guide: https://paymos.io/docs/testing
+//   - Error codes (RFC 9457): https://paymos.io/docs/errors/codes
 package traefik_paymos_webhook
 
 import (
@@ -10,6 +24,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -20,17 +35,34 @@ import (
 )
 
 const (
-	defaultSignatureHeader        = "X-Webhook-Signature"
-	defaultVerifiedHeader         = "X-Paymos-Verified"
-	defaultMaxTimestampSkewSecond = int64(300)
-	minAllowedTimestampSkewSecond = int64(1)
-	maxAllowedTimestampSkewSecond = int64(86400)
-	defaultMaxBodyBytes           = int64(1048576) // 1 MiB
-	minAllowedBodyBytes           = int64(1)
-	maxAllowedBodyBytes           = int64(10485760) // 10 MiB
+	// DefaultSignatureHeader is the canonical Paymos webhook signature header.
+	DefaultSignatureHeader = "X-Webhook-Signature"
+
+	// DefaultVerifiedHeader is stripped from every incoming request and set to
+	// "true" only after valid HMAC-SHA256 verification succeeds.
+	DefaultVerifiedHeader = "X-Paymos-Verified"
+
+	// DefaultMaxTimestampSkewSeconds is the default replay window in seconds (5 minutes).
+	DefaultMaxTimestampSkewSeconds = int64(300)
+
+	// MinAllowedTimestampSkewSeconds is the minimum allowed replay window (1 second).
+	MinAllowedTimestampSkewSeconds = int64(1)
+
+	// MaxAllowedTimestampSkewSeconds is the maximum allowed replay window (24 hours).
+	MaxAllowedTimestampSkewSeconds = int64(86400)
+
+	// DefaultMaxBodyBytes is the default maximum buffered webhook body size (1 MiB).
+	DefaultMaxBodyBytes = int64(1048576)
+
+	// MinAllowedBodyBytes is the minimum allowed webhook body size limit (1 byte).
+	MinAllowedBodyBytes = int64(1)
+
+	// MaxAllowedBodyBytes is the maximum allowed webhook body size limit (10 MiB).
+	MaxAllowedBodyBytes = int64(10485760)
 
 	maxSignatureHeaderBytes = 4096
 	maxHeaderNameBytes      = 128
+	maxMetadataValueBytes   = 128
 	maxMethodTokenBytes     = 32
 	maxSecretsCount         = 16
 	maxSignatureSegments    = 32
@@ -51,6 +83,9 @@ var (
 	problemInvalidRequestBody = []byte(
 		`{"type":"https://paymos.io/docs/errors/codes#invalid_request_body","title":"Invalid request body","status":400,"detail":"The webhook request body could not be read.","code":"invalid_request_body"}`,
 	)
+	problemMisconfigured = []byte(
+		`{"type":"https://paymos.io/docs/errors/codes#misconfigured_middleware","title":"Webhook middleware is not configured","status":500,"detail":"The webhook verification middleware is not initialized.","code":"misconfigured_middleware"}`,
+	)
 )
 
 // Config holds the Traefik dynamic middleware configuration for Paymos webhook verification.
@@ -58,8 +93,12 @@ type Config struct {
 	// Secret is a single Paymos webhook signing secret (for example whsec_...).
 	Secret string `json:"secret,omitempty"`
 
+	// PreviousSecret is an optional rotating Paymos webhook signing secret
+	// accepted alongside Secret during zero-downtime key rotation.
+	PreviousSecret string `json:"previousSecret,omitempty"`
+
 	// Secrets is an optional list of active and rotating Paymos webhook signing secrets.
-	// Combined and deduplicated with Secret.
+	// Combined and deduplicated with Secret and PreviousSecret (maximum 16 total).
 	Secrets []string `json:"secrets,omitempty"`
 
 	// SignatureHeader is the incoming request header containing the Paymos signature.
@@ -84,19 +123,34 @@ type Config struct {
 	VerifiedHeader string `json:"verifiedHeader,omitempty"`
 
 	// TimestampHeader is an optional header stripped from every incoming request and set
-	// to the verified Unix timestamp string after verification succeeds. Disabled when empty.
+	// to the verified Unix timestamp string after verification succeeds (for example
+	// "X-Paymos-Verified-Timestamp"). Disabled when empty.
 	TimestampHeader string `json:"timestampHeader,omitempty"`
+
+	// EventIDHeader is an optional header stripped from every incoming request and set
+	// to the verified payload's top-level JSON string "event_id" (when valid printable
+	// ASCII <= 128 bytes) after verification succeeds (for example "X-Paymos-Event-Id").
+	// Disabled when empty.
+	EventIDHeader string `json:"eventIdHeader,omitempty"`
+
+	// EventTypeHeader is an optional header stripped from every incoming request and set
+	// to the verified payload's top-level JSON string "event_type" (when valid printable
+	// ASCII <= 128 bytes) after verification succeeds (for example "X-Paymos-Event-Type").
+	// Disabled when empty.
+	EventTypeHeader string `json:"eventTypeHeader,omitempty"`
 }
 
 // CreateConfig creates the default middleware configuration.
 func CreateConfig() *Config {
 	return &Config{
-		SignatureHeader:         defaultSignatureHeader,
-		MaxTimestampSkewSeconds: defaultMaxTimestampSkewSecond,
-		MaxBodyBytes:            defaultMaxBodyBytes,
+		SignatureHeader:         DefaultSignatureHeader,
+		MaxTimestampSkewSeconds: DefaultMaxTimestampSkewSeconds,
+		MaxBodyBytes:            DefaultMaxBodyBytes,
 		AllowedMethods:          []string{http.MethodPost},
-		VerifiedHeader:          defaultVerifiedHeader,
+		VerifiedHeader:          DefaultVerifiedHeader,
 		TimestampHeader:         "",
+		EventIDHeader:           "",
+		EventTypeHeader:         "",
 	}
 }
 
@@ -108,6 +162,9 @@ type PaymosWebhook struct {
 	signatureHeader         string
 	verifiedHeader          string
 	timestampHeader         string
+	eventIDHeader           string
+	eventTypeHeader         string
+	managedHeaders          []string
 	maxTimestampSkewSeconds int64
 	maxBodyBytes            int64
 	allowedMethods          map[string]struct{}
@@ -135,15 +192,15 @@ func newWithClock(_ context.Context, next http.Handler, config *Config, name str
 		clock = time.Now
 	}
 
-	secrets, err := collectAndValidateSecrets(config.Secret, config.Secrets)
+	secrets, err := collectAndValidateSecrets(config.Secret, config.PreviousSecret, config.Secrets)
 	if err != nil {
 		return nil, err
 	}
 
-	if config.MaxTimestampSkewSeconds < minAllowedTimestampSkewSecond || config.MaxTimestampSkewSeconds > maxAllowedTimestampSkewSecond {
+	if config.MaxTimestampSkewSeconds < MinAllowedTimestampSkewSeconds || config.MaxTimestampSkewSeconds > MaxAllowedTimestampSkewSeconds {
 		return nil, errors.New("maxTimestampSkewSeconds must be between 1 and 86400")
 	}
-	if config.MaxBodyBytes < minAllowedBodyBytes || config.MaxBodyBytes > maxAllowedBodyBytes {
+	if config.MaxBodyBytes < MinAllowedBodyBytes || config.MaxBodyBytes > MaxAllowedBodyBytes {
 		return nil, errors.New("maxBodyBytes must be between 1 and 10485760")
 	}
 
@@ -160,18 +217,40 @@ func newWithClock(_ context.Context, next http.Handler, config *Config, name str
 		return nil, errors.New("verifiedHeader must not collide with signatureHeader")
 	}
 
-	var tsHeader string
-	if config.TimestampHeader != "" {
-		if err := validateHeaderName(config.TimestampHeader, true); err != nil {
-			return nil, errors.New("timestampHeader: " + err.Error())
+	usedHeaders := map[string]string{
+		strings.ToLower(sigHeader): "signatureHeader",
+		strings.ToLower(verHeader): "verifiedHeader",
+	}
+	managedHeaders := []string{verHeader}
+
+	registerOptionalHeader := func(fieldName, rawName string) (string, error) {
+		if rawName == "" {
+			return "", nil
 		}
-		tsHeader = http.CanonicalHeaderKey(config.TimestampHeader)
-		if strings.EqualFold(tsHeader, sigHeader) {
-			return nil, errors.New("timestampHeader must not collide with signatureHeader")
+		if err := validateHeaderName(rawName, true); err != nil {
+			return "", errors.New(fieldName + ": " + err.Error())
 		}
-		if strings.EqualFold(tsHeader, verHeader) {
-			return nil, errors.New("timestampHeader must not collide with verifiedHeader")
+		canonical := http.CanonicalHeaderKey(rawName)
+		key := strings.ToLower(canonical)
+		if existing, exists := usedHeaders[key]; exists {
+			return "", errors.New(fieldName + " must not collide with " + existing)
 		}
+		usedHeaders[key] = fieldName
+		managedHeaders = append(managedHeaders, canonical)
+		return canonical, nil
+	}
+
+	tsHeader, err := registerOptionalHeader("timestampHeader", config.TimestampHeader)
+	if err != nil {
+		return nil, err
+	}
+	eventIDHeader, err := registerOptionalHeader("eventIdHeader", config.EventIDHeader)
+	if err != nil {
+		return nil, err
+	}
+	eventTypeHeader, err := registerOptionalHeader("eventTypeHeader", config.EventTypeHeader)
+	if err != nil {
+		return nil, err
 	}
 
 	allowedMethods, allowHeader, err := validateAllowedMethods(config.AllowedMethods)
@@ -186,6 +265,9 @@ func newWithClock(_ context.Context, next http.Handler, config *Config, name str
 		signatureHeader:         sigHeader,
 		verifiedHeader:          verHeader,
 		timestampHeader:         tsHeader,
+		eventIDHeader:           eventIDHeader,
+		eventTypeHeader:         eventTypeHeader,
+		managedHeaders:          managedHeaders,
 		maxTimestampSkewSeconds: config.MaxTimestampSkewSeconds,
 		maxBodyBytes:            config.MaxBodyBytes,
 		allowedMethods:          allowedMethods,
@@ -204,19 +286,30 @@ func (m *PaymosWebhook) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		req.Header = make(http.Header)
 	}
 
-	// Always strip spoofable client-supplied verification headers and hop-by-hop
-	// Connection tokens targeting them first on every path.
-	deleteHeaderCaseInsensitive(req.Header, m.verifiedHeader)
-	if m.timestampHeader != "" {
-		deleteHeaderCaseInsensitive(req.Header, m.timestampHeader)
+	// Fail closed if ServeHTTP is invoked on an uninitialized or out-of-bounds handler.
+	if m == nil ||
+		m.next == nil ||
+		len(m.secrets) == 0 ||
+		m.signatureHeader == "" ||
+		m.verifiedHeader == "" ||
+		len(m.allowedMethods) == 0 ||
+		m.maxTimestampSkewSeconds < MinAllowedTimestampSkewSeconds ||
+		m.maxTimestampSkewSeconds > MaxAllowedTimestampSkewSeconds ||
+		m.maxBodyBytes < MinAllowedBodyBytes ||
+		m.maxBodyBytes > MaxAllowedBodyBytes {
+		writeProblem(rw, http.StatusInternalServerError, problemMisconfigured)
+		return
 	}
-	if req.Trailer != nil {
-		deleteHeaderCaseInsensitive(req.Trailer, m.verifiedHeader)
-		if m.timestampHeader != "" {
-			deleteHeaderCaseInsensitive(req.Trailer, m.timestampHeader)
+
+	// Always strip spoofable client-supplied verification and metadata headers
+	// and hop-by-hop Connection tokens targeting them first on every path.
+	for _, hdr := range m.managedHeaders {
+		deleteHeaderCaseInsensitive(req.Header, hdr)
+		if req.Trailer != nil {
+			deleteHeaderCaseInsensitive(req.Trailer, hdr)
 		}
 	}
-	scrubConnectionHeader(req.Header, m.verifiedHeader, m.timestampHeader)
+	scrubConnectionHeader(req.Header, m.managedHeaders...)
 
 	if _, ok := m.allowedMethods[req.Method]; !ok {
 		rw.Header().Set("Allow", m.allowHeader)
@@ -247,7 +340,11 @@ func (m *PaymosWebhook) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if !withinTimestampSkew(m.now().Unix(), parsed.timestamp, m.maxTimestampSkewSeconds) {
+	clock := m.now
+	if clock == nil {
+		clock = time.Now
+	}
+	if !withinTimestampSkew(clock().Unix(), parsed.timestamp, m.maxTimestampSkewSeconds) {
 		writeProblem(rw, http.StatusUnauthorized, problemInvalidSignature)
 		return
 	}
@@ -257,11 +354,13 @@ func (m *PaymosWebhook) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// Restore exact raw request bytes for upstream handlers.
+	// Restore exact raw request bytes and framing headers for upstream handlers.
 	bodyBytes := rawBody
 	req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 	req.ContentLength = int64(len(bodyBytes))
 	req.TransferEncoding = nil
+	deleteHeaderCaseInsensitive(req.Header, "Transfer-Encoding")
+	req.Header.Set("Content-Length", strconv.FormatInt(req.ContentLength, 10))
 	req.GetBody = func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(bodyBytes)), nil
 	}
@@ -269,6 +368,15 @@ func (m *PaymosWebhook) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	req.Header.Set(m.verifiedHeader, "true")
 	if m.timestampHeader != "" {
 		req.Header.Set(m.timestampHeader, parsed.timestampStr)
+	}
+	if m.eventIDHeader != "" || m.eventTypeHeader != "" {
+		eventID, eventType := extractSafeEventMetadata(bodyBytes)
+		if m.eventIDHeader != "" && eventID != "" {
+			req.Header.Set(m.eventIDHeader, eventID)
+		}
+		if m.eventTypeHeader != "" && eventType != "" {
+			req.Header.Set(m.eventTypeHeader, eventType)
+		}
 	}
 
 	m.next.ServeHTTP(rw, req)
@@ -291,6 +399,10 @@ func (m *PaymosWebhook) readBoundedBody(req *http.Request) ([]byte, int, []byte)
 	rawBody, err := io.ReadAll(io.LimitReader(origBody, m.maxBodyBytes+1))
 	_ = origBody.Close()
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return nil, http.StatusRequestEntityTooLarge, problemPayloadTooLarge
+		}
 		return nil, http.StatusBadRequest, problemInvalidRequestBody
 	}
 	if int64(len(rawBody)) > m.maxBodyBytes {
@@ -317,6 +429,53 @@ func (m *PaymosWebhook) verifyHMAC(timestampStr string, rawBody []byte, v1Digest
 		}
 	}
 	return matched == 1
+}
+
+type webhookEventEnvelope struct {
+	EventID   json.RawMessage `json:"event_id"`
+	EventType json.RawMessage `json:"event_type"`
+}
+
+func extractSafeEventMetadata(rawBody []byte) (string, string) {
+	trimmed := bytes.TrimSpace(rawBody)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", ""
+	}
+	var env webhookEventEnvelope
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return "", ""
+	}
+	return decodeSafeHeaderString(env.EventID), decodeSafeHeaderString(env.EventType)
+}
+
+func decodeSafeHeaderString(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var val string
+	if err := json.Unmarshal(raw, &val); err != nil {
+		return ""
+	}
+	if !isSafeMetadataHeaderValue(val) {
+		return ""
+	}
+	return val
+}
+
+func isSafeMetadataHeaderValue(val string) bool {
+	if len(val) == 0 || len(val) > maxMetadataValueBytes {
+		return false
+	}
+	if strings.TrimSpace(val) != val {
+		return false
+	}
+	for i := 0; i < len(val); i++ {
+		b := val[i]
+		if b < 0x20 || b >= 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 type parsedSignature struct {
@@ -386,7 +545,7 @@ func parseSignatureHeader(header string) (parsedSignature, bool) {
 			if len(v1Digests) >= maxV1SignaturesPerReq {
 				return parsedSignature{}, false
 			}
-			if len(val) != 64 {
+			if len(val) != 64 || !isValidLowerHex(val) {
 				return parsedSignature{}, false
 			}
 			digest, err := hex.DecodeString(val)
@@ -445,6 +604,19 @@ func isFutureVersionKey(key string) bool {
 	return true
 }
 
+func isValidLowerHex(val string) bool {
+	if len(val) == 0 {
+		return false
+	}
+	for i := 0; i < len(val); i++ {
+		b := val[i]
+		if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 func isValidEvenHex(val string) bool {
 	if len(val) < 2 || len(val)%2 != 0 {
 		return false
@@ -481,9 +653,12 @@ func withinTimestampSkew(nowUnix, tsUnix, maxSkew int64) bool {
 	return tsUnix-nowUnix <= maxSkew
 }
 
-func collectAndValidateSecrets(single string, multi []string) ([][]byte, error) {
+func collectAndValidateSecrets(single, previous string, multi []string) ([][]byte, error) {
 	rawCount := len(multi)
 	if single != "" {
+		rawCount++
+	}
+	if previous != "" {
 		rawCount++
 	}
 	if rawCount == 0 {
@@ -510,6 +685,11 @@ func collectAndValidateSecrets(single string, multi []string) ([][]byte, error) 
 
 	if single != "" {
 		if err := appendValidated(single); err != nil {
+			return nil, err
+		}
+	}
+	if previous != "" {
+		if err := appendValidated(previous); err != nil {
 			return nil, err
 		}
 	}
@@ -551,10 +731,11 @@ func validateSecret(s string) error {
 		"rk_test_",
 		"sk_live_",
 		"sk_test_",
+		"wgt_",
 	}
 	for _, prefix := range disallowedPrefixes {
 		if strings.HasPrefix(lower, prefix) {
-			return errors.New("webhook signing secret must not be a Paymos API key or API secret")
+			return errors.New("webhook signing secret must not be a Paymos API key, API secret, or widget token")
 		}
 	}
 	return nil

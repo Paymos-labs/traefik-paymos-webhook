@@ -1,10 +1,10 @@
-displayName: Paymos Webhook Signature Verifier
+displayName: Paymos Webhook Verifier
 type: middleware
 iconPath: .assets/icon.png
 import: github.com/Paymos-labs/traefik-paymos-webhook
-summary: Verifies Paymos X-Webhook-Signature HMAC-SHA256 webhook signatures and replay windows at the Traefik edge before forwarding requests upstream.
+summary: Verifies Paymos crypto payment X-Webhook-Signature HMAC-SHA256 webhooks with dual-v1 secret rotation and replay protection.
 testData:
-  secret: whsec_test_example_secret
+  secret: example-traefik-catalog-test-secret-do-not-use
   maxTimestampSkewSeconds: 300
   maxBodyBytes: 1048576
   verifiedHeader: X-Paymos-Verified
